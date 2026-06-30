@@ -386,7 +386,15 @@ METRICS="${METRICS}$(printf ' \033[90m|\033[0m Month: \033[32m$%s\033[0m' "$MONT
 fi # STATUSLINE_MONTH
 
 DIR_DISPLAY=""
-[ "${STATUSLINE_DIR:-0}" = "1" ] && DIR_DISPLAY="$(printf '\033[90m/\033[0m \033[36m%s\033[0m' "$DIR_NAME")"
+if [ "${STATUSLINE_DIR:-0}" = "1" ]; then
+    DIR_NAME_LOWER=$(echo "$DIR_NAME" | tr '[:upper:]' '[:lower:]')
+    BRANCH_LOWER=$(echo "${BRANCH:-}" | tr '[:upper:]' '[:lower:]')
+    if [ -n "$BRANCH_LOWER" ] && [ "$DIR_NAME_LOWER" = "$BRANCH_LOWER" ]; then
+        DIR_DISPLAY="$(printf '\033[90m/\033[0m \033[36m🌲\033[0m')"
+    else
+        DIR_DISPLAY="$(printf '\033[90m/\033[0m \033[36m%s\033[0m' "$DIR_NAME")"
+    fi
+fi
 printf '%s%s%s' "$DIR_DISPLAY" "$GIT_STATUS" "$METRICS"
 STATUSLINE_EOF
 
