@@ -66,6 +66,44 @@ MODEL_ID=$(echo "$input" | jq -r '.model.id')
 MODEL_NAME=$(echo "$input" | jq -r '.model.display_name')
 CONTEXT_WINDOW=$(echo "$input" | jq -r '.context_window')
 
+# Shared awk cost function. Rates are $/MTok; cache is derived from the
+# input rate (5m write 1.25x, 1h write 2x, read 0.1x).
+COST_AWK='
+    function cost(model, spd, ts, inp, cc5, cc1h, cr, out,   i, o) {
+        if (model == "" || model ~ /synthetic/)
+            return 0
+        if (model ~ /fable|mythos/)          { i = 10;  o = 50 }
+        else if (model ~ /opus/) {
+            if (spd == "fast")               { i = 10;  o = 50 }
+            else if (model ~ /claude-3-opus|opus-4-1|opus-4-2025/)
+                                             { i = 15;  o = 75 }
+            else                             { i = 5;   o = 25 }
+        }
+        else if (model ~ /haiku/)            { i = 1;   o = 5 }
+        else if (model ~ /sonnet-5/ && ts < "2026-09-01")
+                                             { i = 2;   o = 10 }
+        else                                 { i = 3;   o = 15 }
+        return (inp/1e6)*i + (cc5/1e6)*i*1.25 + (cc1h/1e6)*i*2 \
+             + (cr/1e6)*i*0.1 + (out/1e6)*o
+    }
+'
+
+# Shared jq projection: one TSV row per assistant message.
+# ts, id, model, speed, input, cache5m, cache1h, cacheRead, output
+USAGE_JQ='
+    select(.type == "assistant" and .message.id != null) |
+    [.timestamp,
+     .message.id,
+     (.message.model // ""),
+     (.message.usage.speed // "standard"),
+     (.message.usage.input_tokens // 0),
+     (.message.usage.cache_creation.ephemeral_5m_input_tokens
+        // .message.usage.cache_creation_input_tokens // 0),
+     (.message.usage.cache_creation.ephemeral_1h_input_tokens // 0),
+     (.message.usage.cache_read_input_tokens // 0),
+     (.message.usage.output_tokens // 0)] | @tsv
+'
+
 if [ "$CONTEXT_WINDOW" != "null" ]; then
     TOTAL_INPUT=$(echo "$CONTEXT_WINDOW" | jq -r '.total_input_tokens')
     TOTAL_OUTPUT=$(echo "$CONTEXT_WINDOW" | jq -r '.total_output_tokens')
@@ -73,23 +111,28 @@ if [ "$CONTEXT_WINDOW" != "null" ]; then
     CURRENT_USAGE=$(echo "$CONTEXT_WINDOW" | jq '.current_usage')
 
     if [ "${STATUSLINE_CONTEXT:-0}" = "1" ]; then
-        # Calculate current context as a thin progress bar (12 chars = ~8.3% per segment)
+        # Thin progress bar (12 chars = ~8.3% per segment). Claude Code already
+        # computes the percentage; only fall back to doing it ourselves if absent.
         BAR_WIDTH=12
-        if [ "$CURRENT_USAGE" != "null" ]; then
-            INPUT_TOKENS=$(echo "$CURRENT_USAGE" | jq -r '.input_tokens')
-            CACHE_CREATE=$(echo "$CURRENT_USAGE" | jq -r '.cache_creation_input_tokens')
-            CACHE_READ=$(echo "$CURRENT_USAGE" | jq -r '.cache_read_input_tokens')
-            CURRENT_CONTEXT=$((INPUT_TOKENS + CACHE_CREATE + CACHE_READ))
+        CONTEXT_PCT=$(echo "$CONTEXT_WINDOW" | jq -r '.used_percentage // empty' | cut -d. -f1)
+        if [ -z "$CONTEXT_PCT" ] && [ "$CURRENT_USAGE" != "null" ] \
+           && [ "${WINDOW_SIZE:-0}" -gt 0 ] 2>/dev/null; then
+            CURRENT_CONTEXT=$(echo "$CURRENT_USAGE" | jq -r '
+                (.input_tokens // 0)
+              + (.cache_creation_input_tokens // 0)
+              + (.cache_read_input_tokens // 0)')
             CONTEXT_PCT=$((CURRENT_CONTEXT * 100 / WINDOW_SIZE))
-            FILLED=$((CONTEXT_PCT * BAR_WIDTH / 100))
-        else
-            CONTEXT_PCT=0
-            FILLED=0
         fi
+        [ -n "$CONTEXT_PCT" ] 2>/dev/null || CONTEXT_PCT=0
+        [ "$CONTEXT_PCT" -gt 100 ] 2>/dev/null && CONTEXT_PCT=100
+        FILLED=$((CONTEXT_PCT * BAR_WIDTH / 100))
         EMPTY=$((BAR_WIDTH - FILLED))
+        # BSD seq counts *down* for `seq 1 0`, so guard both ends: an unguarded
+        # zero-length segment renders two stray characters instead of none.
         BAR_FILLED=""
+        BAR_EMPTY=""
         [ "$FILLED" -gt 0 ] && BAR_FILLED=$(printf '%0.s━' $(seq 1 $FILLED 2>/dev/null))
-        BAR_EMPTY=$(printf '%0.s─' $(seq 1 $EMPTY 2>/dev/null))
+        [ "$EMPTY" -gt 0 ] && BAR_EMPTY=$(printf '%0.s─' $(seq 1 $EMPTY 2>/dev/null))
         # Color: green <50%, yellow 50-79%, red 80%+
         if [ "$CONTEXT_PCT" -ge 80 ]; then
             BAR_COLOR='\033[31m'
@@ -101,41 +144,21 @@ if [ "$CONTEXT_WINDOW" != "null" ]; then
         CONTEXT_INFO=$(printf '%b%s\033[90m%s\033[0m' "$BAR_COLOR" "$BAR_FILLED" "$BAR_EMPTY")
     fi
 
-    # Shared awk cost function (matches ccusage default/online mode)
-    COST_AWK='
-        function cost(model, inp, cc, cr, out) {
-            if (model ~ /fable/)
-                return (inp/1e6)*10 + (cc/1e6)*12.5 + (cr/1e6)*1 + (out/1e6)*50
-            else if (model ~ /opus-4-[5-9]/)
-                return (inp/1e6)*5 + (cc/1e6)*6.25 + (cr/1e6)*0.5 + (out/1e6)*25
-            else if (model ~ /opus-4/)
-                return (inp/1e6)*15 + (cc/1e6)*18.75 + (cr/1e6)*1.5 + (out/1e6)*75
-            else if (model ~ /haiku/)
-                return (inp/1e6)*1 + (cc/1e6)*1.25 + (cr/1e6)*0.1 + (out/1e6)*5
-            else
-                return (inp/1e6)*3 + (cc/1e6)*3.75 + (cr/1e6)*0.3 + (out/1e6)*15
-        }
-    '
-
     if [ "${STATUSLINE_SESSION:-0}" = "1" ]; then
     # Calculate session cost based on model pricing
     # Pricing per million tokens (used only in fallback path)
     case "$MODEL_ID" in
-        *"fable"*)
+        *"fable"*|*"mythos"*)
             INPUT_COST_PER_M=10.00
             OUTPUT_COST_PER_M=50.00
             ;;
-        *"opus-4-5"*|*"opus-4-6"*)
-            INPUT_COST_PER_M=5.00
-            OUTPUT_COST_PER_M=25.00
-            ;;
-        *"opus-4"*)
+        *"claude-3-opus"*|*"opus-4-1"*|*"opus-4-2025"*)
             INPUT_COST_PER_M=15.00
             OUTPUT_COST_PER_M=75.00
             ;;
-        *"sonnet-4"*|*"sonnet"*|*"claude-3-5"*)
-            INPUT_COST_PER_M=3.00
-            OUTPUT_COST_PER_M=15.00
+        *"opus"*)
+            INPUT_COST_PER_M=5.00
+            OUTPUT_COST_PER_M=25.00
             ;;
         *"haiku"*)
             INPUT_COST_PER_M=1.00
@@ -160,20 +183,17 @@ if [ "$CONTEXT_WINDOW" != "null" ]; then
     fi
     SESSION_FILES=$(echo "$SESSION_FILES" | sed '/^$/d')
     if [ -n "$SESSION_FILES" ]; then
-        TOTAL_COST=$(echo "$SESSION_FILES" | xargs jq -r '
-            select(.type == "assistant" and .message.id != null) |
-            [.timestamp,
-             .message.id,
-             (.message.model // ""),
-             (.message.usage.input_tokens // 0),
-             (.message.usage.cache_creation_input_tokens // 0),
-             (.message.usage.cache_read_input_tokens // 0),
-             (.message.usage.output_tokens // 0)] | @tsv
-        ' 2>/dev/null | \
+        SESSION_SCAN_RAW=$(printf '%s\n' "$SESSION_FILES" | tr '\n' '\0' | \
+            xargs -0 jq -r "$USAGE_JQ" 2>/dev/null | \
         sort -t"	" -k1,1 | awk -F"	" "$COST_AWK"'
-            !seen[$2]++ { total += cost($3, $4, $5, $6, $7) }
-            END { printf "%.3f", total+0 }
+            !seen[$2]++ {
+                total  += cost($3, $4, $1, $5, $6, $7, $8, $9)
+                tokens += $5 + $6 + $7 + $8 + $9
+            }
+            END { printf "%.3f\t%d", total+0, tokens+0 }
         ')
+        TOTAL_COST=$(printf '%s' "$SESSION_SCAN_RAW" | cut -f1)
+        SESSION_TOKENS=$(printf '%s' "$SESSION_SCAN_RAW" | cut -f2)
     else
         # Fallback: basic cost without cache tokens
         INPUT_COST=$(echo "$TOTAL_INPUT $INPUT_COST_PER_M" | awk '{printf "%.4f", ($1 / 1000000) * $2}')
@@ -181,8 +201,9 @@ if [ "$CONTEXT_WINDOW" != "null" ]; then
         TOTAL_COST=$(echo "$INPUT_COST $OUTPUT_COST" | awk '{printf "%.3f", $1 + $2}')
     fi
 
-    # Format token count
-    TOTAL_TOKENS=$((TOTAL_INPUT + TOTAL_OUTPUT))
+    # Format token count. TOTAL_INPUT/TOTAL_OUTPUT describe the *current context
+    # window*, not the session, so only use them when the JSONL scan found nothing.
+    TOTAL_TOKENS=${SESSION_TOKENS:-$((TOTAL_INPUT + TOTAL_OUTPUT))}
     if [ $TOTAL_TOKENS -ge 1000000 ]; then
         TOKEN_DISPLAY=$(echo "$TOTAL_TOKENS" | awk '{printf "%.1fM", $1/1000000}')
     elif [ $TOTAL_TOKENS -ge 1000 ]; then
@@ -225,23 +246,14 @@ if [ "$CONTEXT_WINDOW" != "null" ]; then
         TODAY_TOKENS_RAW=$(jq -r '.tokens // 0' "$TODAY_CACHE" 2>/dev/null)
     else
         TODAY_SCAN_RAW=$(find "$CLAUDE_DIR/projects" -name "*.jsonl" -print0 2>/dev/null | \
-            xargs -0 jq -r --arg today_utc "$TODAY_UTC" --arg tomorrow_utc "$TOMORROW_UTC" '
-                select(
-                    .type == "assistant" and
-                    .message.id != null and
-                    .timestamp >= $today_utc and
-                    .timestamp < $tomorrow_utc
-                ) |
-                [.timestamp,
-                 .message.id,
-                 (.message.model // ""),
-                 (.message.usage.input_tokens // 0),
-                 (.message.usage.cache_creation_input_tokens // 0),
-                 (.message.usage.cache_read_input_tokens // 0),
-                 (.message.usage.output_tokens // 0)] | @tsv
-            ' 2>/dev/null | \
+            xargs -0 jq -r --arg s "$TODAY_UTC" --arg e "$TOMORROW_UTC" '
+                select(.timestamp >= $s and .timestamp < $e) |
+            '"$USAGE_JQ" 2>/dev/null | \
             sort -t"	" -k1,1 | awk -F"	" "$COST_AWK"'
-                !seen[$2]++ { total += cost($3, $4, $5, $6, $7); tokens += $4+$5+$6+$7 }
+                !seen[$2]++ {
+                    total  += cost($3, $4, $1, $5, $6, $7, $8, $9)
+                    tokens += $5 + $6 + $7 + $8 + $9
+                }
                 END { printf "%.3f\t%d", total+0, tokens+0 }
             ')
         TODAY_TOTAL_RAW=$(printf '%s' "$TODAY_SCAN_RAW" | cut -f1)
@@ -364,16 +376,10 @@ else
 
     MONTH_TOTAL_RAW=$(find "$CLAUDE_DIR/projects" -name "*.jsonl" -print0 2>/dev/null | \
         xargs -0 jq -r --arg s "$MONTH_START_UTC" --arg e "$NEXT_MONTH_UTC" '
-            select(.type == "assistant" and .message.id != null and
-                   .timestamp >= $s and .timestamp < $e) |
-            [.timestamp, .message.id, (.message.model // ""),
-             (.message.usage.input_tokens // 0),
-             (.message.usage.cache_creation_input_tokens // 0),
-             (.message.usage.cache_read_input_tokens // 0),
-             (.message.usage.output_tokens // 0)] | @tsv
-        ' 2>/dev/null | \
+            select(.timestamp >= $s and .timestamp < $e) |
+        '"$USAGE_JQ" 2>/dev/null | \
         sort -t"	" -k1,1 | awk -F"	" "$COST_AWK"'
-            !seen[$2]++ { total += cost($3, $4, $5, $6, $7) }
+            !seen[$2]++ { total += cost($3, $4, $1, $5, $6, $7, $8, $9) }
             END { printf "%.3f", total+0 }
         ')
     NOW_MONTH_TS=$(date +%s)
